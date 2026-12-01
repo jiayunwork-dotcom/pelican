@@ -2,10 +2,39 @@ import hashlib
 import logging
 import os
 import pickle
+import tempfile
 
 from pelican.utils import mkdir_p
 
 logger = logging.getLogger(__name__)
+
+# Cachers created while a public build is active register themselves in the
+# current registry (a list) so the build can defer and later flush their
+# cache writes. Kept at module level on purpose: it must never be reachable
+# from the settings/context objects that get pickled into content caches.
+_ACTIVE_CACHER_REGISTRIES: list[list] = []
+
+
+def push_cacher_registry() -> list:
+    """Start collecting cachers for a new (public) build."""
+    registry: list = []
+    _ACTIVE_CACHER_REGISTRIES.append(registry)
+    return registry
+
+
+def pop_cacher_registry(registry: list) -> None:
+    """Stop collecting cachers in the given registry."""
+    if _ACTIVE_CACHER_REGISTRIES and _ACTIVE_CACHER_REGISTRIES[-1] is registry:
+        _ACTIVE_CACHER_REGISTRIES.pop()
+    elif registry in _ACTIVE_CACHER_REGISTRIES:
+        _ACTIVE_CACHER_REGISTRIES.remove(registry)
+
+
+def active_cacher_registry() -> list:
+    """Return the registry collecting cachers of the current build."""
+    if not _ACTIVE_CACHER_REGISTRIES:
+        raise RuntimeError("No active cacher registry")
+    return _ACTIVE_CACHER_REGISTRIES[-1]
 
 
 class FileDataCacher:
@@ -21,6 +50,15 @@ class FileDataCacher:
         self.settings = settings
         self._cache_path = os.path.join(self.settings["CACHE_PATH"], cache_name)
         self._cache_data_policy = caching_policy
+        # When set, save_cache() only marks the cache as pending; the data
+        # is written by flush_deferred_caches() once the build is known to
+        # have succeeded. This is used by public builds, whose output is
+        # swapped into place atomically and whose cache updates must follow
+        # the same all-or-nothing rule.
+        self._defer_cache_saves = False
+        self._cache_save_pending = False
+        if _ACTIVE_CACHER_REGISTRIES:
+            _ACTIVE_CACHER_REGISTRIES[-1].append(self)
         if self.settings["GZIP_CACHE"]:
             import gzip
 
@@ -67,14 +105,103 @@ class FileDataCacher:
     def save_cache(self):
         """Save the updated cache"""
         if self._cache_data_policy:
+            if self._defer_cache_saves:
+                # Public build: do not touch the shared cache until the
+                # generated output has been swapped into place. The cache is
+                # serialized right away, while the content objects still
+                # carry their pristine parsed state; rendering later in the
+                # build mutates those objects in place, and those mutations
+                # must never be persisted (otherwise a public build could
+                # pollute the cache a normal build relies on).
+                self._cache_save_pending = True
+                try:
+                    self._deferred_cache_blob = pickle.dumps(self._cache)
+                except (pickle.PicklingError, TypeError) as err:
+                    logger.warning(
+                        "Could not save cache %s\n ... %s",
+                        self._cache_path,
+                        err,
+                    )
+                    self._deferred_cache_blob = None
+                return
+            self._write_cache(self._cache, merge=False)
+
+    def _write_cache(self, data, merge=True):
+        """Write a cache mapping to disk, atomically.
+
+        When ``merge`` is True (deferred public-build saves), entries another
+        process may have stored for source files this run did not touch are
+        preserved: the on-disk cache is re-read first and merged with the
+        current data, which takes precedence for the files this run
+        processed. Immediate saves keep the historical behavior and replace
+        the file with the in-memory cache. The file is replaced atomically so
+        a failed write cannot corrupt an existing cache.
+        """
+        try:
+            if merge:
+                merged = self._load_on_disk_cache()
+                merged.update(data)
+            else:
+                merged = data
+            directory = self.settings["CACHE_PATH"]
+            mkdir_p(directory)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=os.path.basename(self._cache_path) + ".",
+                dir=directory,
+            )
+            os.close(fd)
             try:
-                mkdir_p(self.settings["CACHE_PATH"])
-                with self._cache_open(self._cache_path, "wb") as fhandle:
-                    pickle.dump(self._cache, fhandle)
-            except (OSError, pickle.PicklingError, TypeError) as err:
-                logger.warning(
-                    "Could not save cache %s\n ... %s", self._cache_path, err
-                )
+                with self._cache_open(tmp_path, "wb") as fhandle:
+                    pickle.dump(merged, fhandle)
+                os.replace(tmp_path, self._cache_path)
+            except BaseException:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
+        except (OSError, pickle.PicklingError, TypeError) as err:
+            logger.warning("Could not save cache %s\n ... %s", self._cache_path, err)
+
+    def _load_on_disk_cache(self):
+        """Return the cache currently stored on disk, or an empty dict."""
+        try:
+            with self._cache_open(self._cache_path, "rb") as fhandle:
+                data = pickle.load(fhandle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, UnicodeDecodeError, pickle.PickleError) as err:
+            logger.debug(
+                "Cannot merge cache %s, starting from this run's data.\n%s",
+                self._cache_path,
+                err,
+            )
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return data
+
+    def defer_cache_saves(self):
+        """Hold back cache writes until flush_deferred_caches() is called."""
+        self._defer_cache_saves = True
+        self._cache_save_pending = False
+        self._deferred_cache_blob = None
+
+    def flush_deferred_caches(self):
+        """Write a cache whose save was deferred, if a save was requested."""
+        if (
+            self._cache_data_policy
+            and self._defer_cache_saves
+            and self._cache_save_pending
+        ):
+            self._cache_save_pending = False
+            blob = self._deferred_cache_blob
+            self._deferred_cache_blob = None
+            if blob is None:
+                return
+            data = pickle.loads(blob)
+            # merge so entries other builds stored in the meantime survive
+            self._write_cache(data, merge=True)
 
 
 class FileStampDataCacher(FileDataCacher):

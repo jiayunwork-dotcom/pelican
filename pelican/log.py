@@ -7,6 +7,9 @@ from rich.logging import RichHandler
 __all__ = ["init"]
 
 console = Console()
+# a console bound to standard error, for messages that must reach stderr
+# regardless of where the regular (stdout) logging console points
+error_console = Console(stderr=True)
 
 
 class LimitFilter(logging.Filter):

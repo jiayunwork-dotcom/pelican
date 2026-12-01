@@ -21,8 +21,17 @@ __path__ = extend_path(__path__, __name__)
 
 # pelican.log has to be the first pelican module to be loaded
 # because logging.setLoggerClass has to be called before logging.getLogger
-from pelican.log import console, DEFAULT_LOG_HANDLER  # noqa: I001
+from pelican.log import (  # noqa: I001
+    console,
+    DEFAULT_LOG_HANDLER,
+    error_console,
+)
 from pelican.log import init as init_logging
+from pelican.cache import (
+    active_cacher_registry,
+    pop_cacher_registry,
+    push_cacher_registry,
+)
 from pelican.generators import (
     ArticlesGenerator,
     PagesGenerator,
@@ -44,6 +53,21 @@ except Exception:
 
 DEFAULT_CONFIG_NAME = "pelicanconf.py"
 logger = logging.getLogger(__name__)
+
+
+class PublicBuildError(RuntimeError):
+    """Raised when a public build cannot publish the selected content.
+
+    ``paths`` lists every selected source file that could not be read,
+    parsed, or that was missing mandatory metadata. The paths are
+    relative to the content path, use '/' as the separator, are
+    de-duplicated and sorted lexicographically.
+    """
+
+    def __init__(self, paths):
+        self.paths = sorted(set(paths))
+        message = "Public build failed for:\n{}".format("\n".join(self.paths))
+        super().__init__(message)
 
 
 class Pelican:
@@ -106,19 +130,29 @@ class Pelican:
         The existing output directory is left untouched if the build fails,
         and files from previous builds that are not generated again are
         removed when the new output is moved into place.
+
+        Content caches are not written during the build: their updates are
+        flushed to the shared cache path only after the output directory has
+        been replaced successfully, and merged with entries other builds
+        stored there in the meantime.
         """
         output_path = self.output_path
         final_path = os.path.abspath(output_path)
         parent = os.path.dirname(final_path)
         os.makedirs(parent, exist_ok=True)
         staging_path = tempfile.mkdtemp(prefix=".pelican-public-", dir=parent)
+        # every reader/generator cacher created for this run registers here
+        registry = push_cacher_registry()
         try:
             self.output_path = staging_path
             self._run()
             self.output_path = output_path
             self._swap_output_directory(staging_path, final_path)
             staging_path = None
+            for cacher in registry:
+                cacher.flush_deferred_caches()
         finally:
+            pop_cacher_registry(registry)
             self.output_path = output_path
             if staging_path is not None:
                 shutil.rmtree(staging_path, ignore_errors=True)
@@ -160,6 +194,8 @@ class Pelican:
         """Run the generators and return"""
         start_time = time.time()
 
+        public_build = self.settings.get("PUBLIC_EXCLUDE_ARTICLES") is not None
+
         context = self.settings.copy()
         # Share these among all the generators and content objects
         # They map source paths to Content objects or None
@@ -179,6 +215,13 @@ class Pelican:
             for cls in self._get_generator_classes()
         ]
 
+        if public_build:
+            # all cachers of this run joined the active registry while the
+            # generators were constructed; hold their saves back until the
+            # staged output has been swapped into place
+            for cacher in active_cacher_registry():
+                cacher.defer_cache_saves()
+
         # Delete the output directory if (1) the appropriate setting is True
         # and (2) that directory is not the parent of the source directory
         if self.delete_outputdir and os.path.commonpath(
@@ -193,6 +236,11 @@ class Pelican:
                 p.generate_context()
             if hasattr(p, "check_disabled_readers"):
                 p.check_disabled_readers()
+
+        if public_build and context.get("public_build_failures"):
+            # Abort before any template is rendered so neither the output
+            # directory nor the shared cache can be partially updated.
+            raise PublicBuildError(context["public_build_failures"])
 
         # for plugins that create/edit the summary
         logger.debug("Signal all_generators_finalized.send(<generators>)")
@@ -745,6 +793,19 @@ def main(argv=None):
                 pelican.run()
     except KeyboardInterrupt:
         logger.warning("Keyboard interrupt received. Exiting.")
+    except PublicBuildError as e:
+        # list the same de-duplicated, sorted paths on stderr and fail
+        for path in e.paths:
+            error_console.print(f"Public build failed: {path}")
+        logger.critical(
+            "%s: %d unprocessable source file(s); "
+            "the previous output and cache were kept.",
+            e.__class__.__name__,
+            len(e.paths),
+        )
+        if args.verbosity == logging.DEBUG:
+            console.print_exception()
+        sys.exit(getattr(e, "exitcode", 1))
     except Exception as e:
         logger.critical("%s: %s", e.__class__.__name__, e)
 

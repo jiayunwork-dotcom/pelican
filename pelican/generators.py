@@ -223,6 +223,17 @@ class Generator:
         key = "static_content" if static else "generated_content"
         self.context[key][posixize_path(os.path.normpath(path))] = None
 
+    def _add_public_build_failure(self, path):
+        """Record a selected source file that a public build cannot publish.
+
+        Read/parse errors and missing mandatory metadata are failures;
+        skipped or explicitly excluded source files are not. The path
+        argument is relative to self.path.
+        """
+        self.context.setdefault("public_build_failures", set()).add(
+            posixize_path(os.path.normpath(path))
+        )
+
     def _is_potential_source_path(self, path, static=False):
         """Return True if path was supposed to be used as a source file.
         (This includes all source files that have been found by generators
@@ -672,6 +683,14 @@ class ArticlesGenerator(CachingGenerator):
         for f in self.get_files(
             self.settings["ARTICLE_PATHS"], exclude=self.settings["ARTICLE_EXCLUDES"]
         ):
+            relative_path = (
+                posixize_path(os.path.normpath(f))
+                if public_excludes is not None
+                else None
+            )
+            is_public_excluded = (
+                public_excludes is not None and relative_path in public_excludes
+            )
             article = self.get_cached_data(f, None)
             if article is None:
                 try:
@@ -693,6 +712,10 @@ class ArticlesGenerator(CachingGenerator):
                         exc_info=self.settings.get("DEBUG", False),
                     )
                     self._add_failed_source_path(f)
+                    # files excluded from the public build are allowed to be
+                    # unreadable: they never reach the published site
+                    if public_excludes is not None and not is_public_excluded:
+                        self._add_public_build_failure(f)
                     continue
 
                 if isinstance(article, SkipStub):
@@ -701,6 +724,8 @@ class ArticlesGenerator(CachingGenerator):
 
                 if not article.is_valid():
                     self._add_failed_source_path(f)
+                    if public_excludes is not None and not is_public_excluded:
+                        self._add_public_build_failure(f)
                     continue
 
                 self.cache_data(f, article)
@@ -712,14 +737,16 @@ class ArticlesGenerator(CachingGenerator):
                 article.settings = self.settings
                 article._context = self.context
 
-            if public_excludes is not None:
-                relative_path = posixize_path(os.path.normpath(f))
-                if relative_path in public_excludes:
-                    public_excluded_articles[relative_path] = article
-                    # Record the source path so that it is not copied as a
-                    # static file, but do not generate anything for it.
-                    self._add_failed_source_path(f)
-                    continue
+            if is_public_excluded:
+                # Excluded on purpose: keep the parsed article so that
+                # {filename} links can be redirected to another member of
+                # its translation group, but generate nothing for it. The
+                # source path is also recorded so it is not copied as a
+                # static file. Neither reading nor parsing it can fail the
+                # public build.
+                public_excluded_articles[relative_path] = article
+                self._add_failed_source_path(f)
+                continue
 
             if article.status == "published":
                 all_articles.append(article)
@@ -949,6 +976,7 @@ class PagesGenerator(CachingGenerator):
         all_pages = []
         hidden_pages = []
         draft_pages = []
+        public_build = self.settings.get("PUBLIC_EXCLUDE_ARTICLES") is not None
         for f in self.get_files(
             self.settings["PAGE_PATHS"], exclude=self.settings["PAGE_EXCLUDES"]
         ):
@@ -973,6 +1001,8 @@ class PagesGenerator(CachingGenerator):
                         exc_info=self.settings.get("DEBUG", False),
                     )
                     self._add_failed_source_path(f)
+                    if public_build:
+                        self._add_public_build_failure(f)
                     continue
 
                 if isinstance(page, SkipStub):
@@ -981,6 +1011,8 @@ class PagesGenerator(CachingGenerator):
 
                 if not page.is_valid():
                     self._add_failed_source_path(f)
+                    if public_build:
+                        self._add_public_build_failure(f)
                     continue
 
                 self.cache_data(f, page)

@@ -1,9 +1,13 @@
+import gzip
 import os
+import pickle
 import shutil
+import subprocess
+import sys
 import unittest
 from tempfile import mkdtemp
 
-from pelican import Pelican, main
+from pelican import Pelican, PublicBuildError, main
 from pelican.settings import read_settings
 from pelican.tests.support import LoggedTestCase, mute
 
@@ -261,7 +265,7 @@ class TestPublicExcludeGeneration(PublicExcludeTestCase):
         # with the lexicographically first source path wins
         write_file(
             os.path.join(self.content_path, "main.md"),
-            "Title: Main\nDate: 2024-01-01\nSlug: main\n\n" "[go]({filename}bar.md)\n",
+            "Title: Main\nDate: 2024-01-01\nSlug: main\n\n[go]({filename}bar.md)\n",
         )
         write_file(
             os.path.join(self.content_path, "bar.md"),
@@ -482,6 +486,339 @@ class TestPublicExcludeCaching(PublicExcludeTestCase):
             finally:
                 pelican.readers.MarkdownReader.read = original
             self.assertEqual(reads, [], f"files were re-read with a warm {layer} cache")
+
+
+# An RST document whose title underline is too short, copied from the
+# repository's parse_error fixture: docutils raises while parsing it.
+PARSE_ERROR_RST = """\
+Page with a parse error
+#############
+
+The underline is too short.
+"""
+
+# A markdown article missing the mandatory date metadata.
+MISSING_DATE_MD = """\
+Title: No Date
+Slug: no-date
+
+This article has no date.
+"""
+
+# A markdown page missing the mandatory title metadata.
+MISSING_TITLE_MD = """\
+Slug: no-title
+
+This page has no title.
+"""
+
+# A markdown document that asks to be skipped, which must not count as a
+# failure even in public builds.
+SKIP_MD = """\
+Title: Skipped
+Date: 2024-01-09
+Slug: skipped
+Status: skip
+
+Skip body.
+"""
+
+
+class TestPublicBuildFailures(PublicExcludeTestCase):
+    def write_source(self, name, content):
+        write_file(os.path.join(self.content_path, name), content)
+
+    def build_expect_failure(self, **overrides):
+        pelican = Pelican(settings=self.get_settings(**overrides))
+        with self.assertRaises(PublicBuildError) as cm:
+            mute(True)(pelican.run)()
+        return cm.exception
+
+    def test_exception_is_runtime_error(self):
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertIsInstance(err, RuntimeError)
+
+    def test_parse_error_article_is_a_failure(self):
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(err.paths, ["broken.rst"])
+
+    def test_repo_parse_error_fixture_is_a_failure(self):
+        # use the same parse_error.rst fixture the rest of the suite uses
+        fixture = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "parse_error",
+            "parse_error.rst",
+        )
+        target = os.path.join(self.content_path, "fixture-broken.rst")
+        shutil.copyfile(fixture, target)
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(err.paths, ["fixture-broken.rst"])
+
+    def test_missing_mandatory_metadata_is_a_failure(self):
+        self.write_source("no-date.md", MISSING_DATE_MD)
+        write_file(
+            os.path.join(self.content_path, "pages", "no-title.md"),
+            MISSING_TITLE_MD,
+        )
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(err.paths, ["no-date.md", "pages/no-title.md"])
+
+    def test_paths_are_deduplicated_and_sorted(self):
+        self.write_source("z-broken.rst", PARSE_ERROR_RST)
+        self.write_source(os.path.join("sub", "a-broken.rst"), PARSE_ERROR_RST)
+        self.write_source("z-broken-copy.rst", PARSE_ERROR_RST)
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(
+            err.paths,
+            ["sub/a-broken.rst", "z-broken-copy.rst", "z-broken.rst"],
+        )
+        # the attribute always stores a sorted, de-duplicated list
+        self.assertEqual(err.paths, sorted(set(err.paths)))
+        self.assertNotIn("\\", "".join(err.paths))
+
+    def test_skipped_document_is_not_a_failure(self):
+        self.write_source("skipped.md", SKIP_MD)
+        # a skipped document alone must not fail the public build
+        self.build(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertTrue(self.output_exists("linker.html"))
+
+    def test_excluded_unreadable_article_is_not_a_failure(self):
+        # the broken article is on the exclude list: it never reaches the
+        # published site, so it cannot fail the public build
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        self.build(PUBLIC_EXCLUDE_ARTICLES=["broken.rst"])
+        self.assertTrue(self.output_exists("linker.html"))
+        self.assertFalse(self.output_exists("broken.html"))
+
+    def test_excluded_invalid_article_is_not_a_failure(self):
+        self.write_source("no-date.md", MISSING_DATE_MD)
+        self.build(PUBLIC_EXCLUDE_ARTICLES=["no-date.md"])
+        self.assertTrue(self.output_exists("linker.html"))
+
+    def test_empty_list_still_enforces_failures(self):
+        # an empty list enables public mode, so failures still abort
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        err = self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(err.paths, ["broken.rst"])
+
+    def test_none_keeps_legacy_skip_behavior(self):
+        # without the setting, an unreadable file is skipped, not fatal
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        pelican = Pelican(settings=self.get_settings())
+        mute(True)(pelican.run)()
+        self.assertTrue(self.output_exists("linker.html"))
+        self.assertFalse(self.output_exists("broken.html"))
+
+    def test_failure_aborts_before_rendering(self):
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        # nothing was rendered into a new output directory
+        self.assertFalse(os.path.exists(self.output_path))
+
+    def test_failure_keeps_existing_output_byte_for_byte(self):
+        self.build(PUBLIC_EXCLUDE_ARTICLES=[])
+        write_file(os.path.join(self.output_path, "precious.txt"), "keep these bytes")
+        before = self.collect_tree(self.output_path)
+        self.write_source("broken.rst", PARSE_ERROR_RST)
+        self.build_expect_failure(PUBLIC_EXCLUDE_ARTICLES=[])
+        self.assertEqual(before, self.collect_tree(self.output_path))
+
+    def test_command_line_exits_nonzero_and_lists_paths_on_stderr(self):
+        self.write_source("z-broken.rst", PARSE_ERROR_RST)
+        self.write_source(os.path.join("sub", "a-broken.rst"), PARSE_ERROR_RST)
+        settings_file = os.path.join(self.temp_path, "pelicanconf.py")
+        write_file(
+            settings_file,
+            "SITEURL = 'https://example.com'\n"
+            "TIMEZONE = 'UTC'\n"
+            "PUBLIC_EXCLUDE_ARTICLES = []\n",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pelican",
+                self.content_path,
+                "-s",
+                settings_file,
+                "-o",
+                self.output_path,
+                "--cache-path",
+                self.cache_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        for path in ("sub/a-broken.rst", "z-broken.rst"):
+            self.assertIn(path, proc.stderr)
+        # the failing run creates neither output nor cache
+        self.assertFalse(os.path.exists(self.output_path))
+        self.assertFalse(os.path.exists(self.cache_path))
+
+    @staticmethod
+    def collect_tree(root):
+        result = {}
+        for dirpath, _, files in os.walk(root):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                with open(full, "rb") as handle:
+                    result[os.path.relpath(full, root)] = handle.read()
+        return result
+
+
+class TestPublicBuildFailureCaching(PublicExcludeTestCase):
+    def cache_overrides(self, layer, cache_path=None):
+        overrides = {
+            "CACHE_CONTENT": True,
+            "LOAD_CONTENT_CACHE": True,
+            "CONTENT_CACHING_LAYER": layer,
+            "PUBLIC_EXCLUDE_ARTICLES": [],
+        }
+        if cache_path is not None:
+            overrides["CACHE_PATH"] = cache_path
+        return overrides
+
+    def make_isolated_site(self, tag):
+        """Create an independent content/output/cache triple for one layer.
+
+        Reusing the shared fixture content across layer iterations would let
+        a broken file written for one layer leak into the next one, so each
+        layer gets its own directory tree.
+        """
+        root = os.path.join(self.temp_path, f"site-{tag}")
+        content = os.path.join(root, "content")
+        pages = os.path.join(content, "pages")
+        os.makedirs(pages)
+        write_file(os.path.join(content, "good.md"), SOLO)
+        write_file(os.path.join(content, "linker.md"), LINKER)
+        write_file(os.path.join(pages, "about.md"), PAGE)
+        return {
+            "content": content,
+            "output": os.path.join(root, "output"),
+            "cache": os.path.join(root, "cache"),
+        }
+
+    def isolated_settings(self, site, layer, **extra):
+        return read_settings(
+            path=None,
+            override={
+                "PATH": site["content"],
+                "OUTPUT_PATH": site["output"],
+                "CACHE_PATH": site["cache"],
+                "SITEURL": "https://example.com",
+                "TIMEZONE": "UTC",
+                "DEFAULT_LANG": "en",
+                **self.cache_overrides(layer),
+                **extra,
+            },
+        )
+
+    def test_failed_build_writes_no_cache_for_either_layer(self):
+        for layer in ("reader", "generator"):
+            with self.subTest(layer=layer):
+                site = self.make_isolated_site(f"no-cache-{layer}")
+                write_file(os.path.join(site["content"], "broken.rst"), PARSE_ERROR_RST)
+                pelican = Pelican(settings=self.isolated_settings(site, layer))
+                with self.assertRaises(PublicBuildError):
+                    mute(True)(pelican.run)()
+                self.assertFalse(os.path.exists(site["cache"]))
+                self.assertFalse(os.path.exists(site["output"]))
+
+    def test_failure_keeps_existing_cache_bytes_for_either_layer(self):
+        for layer in ("reader", "generator"):
+            with self.subTest(layer=layer):
+                site = self.make_isolated_site(f"keep-cache-{layer}")
+                # a successful public build primes the cache
+                mute(True)(Pelican(settings=self.isolated_settings(site, layer)).run)()
+                before = TestPublicBuildFailures.collect_tree(site["cache"])
+                # a later broken build must leave the cache and output
+                # untouched
+                write_file(os.path.join(site["content"], "broken.rst"), PARSE_ERROR_RST)
+                pelican = Pelican(settings=self.isolated_settings(site, layer))
+                with self.assertRaises(PublicBuildError):
+                    mute(True)(pelican.run)()
+                self.assertEqual(
+                    before,
+                    TestPublicBuildFailures.collect_tree(site["cache"]),
+                )
+
+    def test_fixed_source_rebuilds_like_empty_cache_for_either_layer(self):
+        for layer in ("reader", "generator"):
+            with self.subTest(layer=layer):
+                site = self.make_isolated_site(f"rebuild-{layer}")
+                broken = os.path.join(site["content"], "broken.rst")
+                write_file(broken, PARSE_ERROR_RST)
+                pelican = Pelican(settings=self.isolated_settings(site, layer))
+                with self.assertRaises(PublicBuildError):
+                    mute(True)(pelican.run)()
+                # fix the source and rebuild, simulating a fresh process that
+                # reuses the (still empty, because the build failed) cache
+                write_file(
+                    broken,
+                    "Fixed Title\n===========\n\n:date: 2024-02-01\n\nfixed body\n",
+                )
+                mute(True)(Pelican(settings=self.isolated_settings(site, layer)).run)()
+                warm = TestPublicBuildFailures.collect_tree(site["output"])
+                fresh = self.make_isolated_site(f"rebuild-fresh-{layer}")
+                write_file(
+                    os.path.join(fresh["content"], "broken.rst"),
+                    "Fixed Title\n===========\n\n:date: 2024-02-01\n\nfixed body\n",
+                )
+                mute(True)(Pelican(settings=self.isolated_settings(fresh, layer)).run)()
+                self.assertEqual(
+                    warm,
+                    TestPublicBuildFailures.collect_tree(fresh["output"]),
+                )
+
+    def test_public_build_preserves_normal_build_cache_entries(self):
+        # normal build primes the shared cache for every source file
+        normal_cache = os.path.join(self.temp_path, "shared-cache")
+        normal_out = os.path.join(self.temp_path, "normal")
+        self.build(
+            OUTPUT_PATH=normal_out,
+            CACHE_PATH=normal_cache,
+            CACHE_CONTENT=True,
+            LOAD_CONTENT_CACHE=True,
+            CONTENT_CACHING_LAYER="generator",
+        )
+        # another source the public build never sees gets an entry, as if a
+        # concurrent normal build had written it in the meantime
+        cache_file = os.path.join(normal_cache, "ArticlesGenerator")
+        self.inject_foreign_cache_entry(cache_file, "other.md")
+
+        public_out = os.path.join(self.temp_path, "public")
+        mute(True)(
+            Pelican(
+                settings=self.get_settings(
+                    OUTPUT_PATH=public_out,
+                    CACHE_PATH=normal_cache,
+                    CACHE_CONTENT=True,
+                    LOAD_CONTENT_CACHE=True,
+                    CONTENT_CACHING_LAYER="generator",
+                    PUBLIC_EXCLUDE_ARTICLES=["group-en.md"],
+                )
+            ).run
+        )()
+        entries = self.read_cache_keys(cache_file)
+        self.assertIn("./other.md", entries)
+        self.assertIn("./linker.md", entries)
+
+    @staticmethod
+    def read_cache_keys(cache_file):
+        with gzip.open(cache_file, "rb") as handle:
+            return set(pickle.load(handle).keys())
+
+    @staticmethod
+    def inject_foreign_cache_entry(cache_file, key):
+        with gzip.open(cache_file, "rb") as handle:
+            data = pickle.load(handle)
+        data[f"./{key}"] = ("foreign-stamp", "foreign-entry")
+        with gzip.open(cache_file, "wb") as handle:
+            pickle.dump(data, handle)
 
 
 if __name__ == "__main__":

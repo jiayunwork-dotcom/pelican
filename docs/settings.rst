@@ -124,6 +124,32 @@ Basic settings
      previous builds are removed, while a failed build leaves the existing
      output directory untouched.
 
+   A public build also fails fast on content it is supposed to publish.
+   Every article and page selected by the article and page generators is
+   checked; if any selected source cannot be read or parsed, or is missing
+   mandatory metadata (``title`` for pages; ``title``, ``date`` and
+   ``category`` for articles), the build raises
+   :class:`pelican.PublicBuildError` before any template is rendered. The
+   exception's ``paths`` attribute lists the offending sources relative to
+   the content path, using ``/`` as the separator, de-duplicated and sorted
+   lexicographically. On the command line the process exits with a non-zero
+   status and prints the same list of paths to standard error.
+
+   The following are *not* treated as failures: sources that are not
+   selected by the generators (ignored files or excluded paths), documents
+   actively skipped through ``Status: skip``, and articles listed in
+   ``PUBLIC_EXCLUDE_ARTICLES`` — an unreadable or invalid article on that
+   list is simply never published. When the setting is ``None``, unreadable
+   sources keep the historical behavior: they are logged and skipped and
+   the build continues.
+
+   Because the check runs before rendering, a failed public build is
+   all-or-nothing. The previous output directory keeps its original bytes,
+   and this run's content caches are not written: if no output directory or
+   cache file existed beforehand, none is created. Once the offending
+   sources are fixed, rebuilding in a new process produces exactly the same
+   result as a build started with an empty cache.
+
    Duplicate entries and entries pointing to source files that no longer
    exist are allowed. Any other value — a non-list value, non-string
    entries, absolute paths, backslashes, empty path segments, or ``.`` and
@@ -133,7 +159,13 @@ Basic settings
    They may share the same ``CACHE_PATH`` (located outside the output
    directories): content caching at the reader or generator layer stays
    correct when only this setting changes between builds, and unchanged
-   sources keep hitting the cache.
+   sources keep hitting the cache. Cache updates of a public build are held
+   back until the staged output has been swapped into place, then merged
+   with whatever the cache file currently contains, so entries another
+   (for example, full) build stored for other sources in the meantime are
+   preserved. A failed public build never removes those entries either.
+   A valid cache entry left for a given source by either kind of build is
+   reused by the other, subject to the usual modification checks.
 
 .. data:: JINJA_ENVIRONMENT = {'trim_blocks': True, 'lstrip_blocks': True}
 
