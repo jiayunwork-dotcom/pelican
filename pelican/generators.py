@@ -664,6 +664,11 @@ class ArticlesGenerator(CachingGenerator):
         all_articles = []
         all_drafts = []
         hidden_articles = []
+        # source path -> Content, for articles excluded from the public build
+        public_excluded_articles = {}
+        public_excludes = self.settings.get("PUBLIC_EXCLUDE_ARTICLES")
+        if public_excludes is not None:
+            public_excludes = set(public_excludes)
         for f in self.get_files(
             self.settings["ARTICLE_PATHS"], exclude=self.settings["ARTICLE_EXCLUDES"]
         ):
@@ -699,6 +704,22 @@ class ArticlesGenerator(CachingGenerator):
                     continue
 
                 self.cache_data(f, article)
+            else:
+                # Content objects restored from the cache still carry the
+                # settings and shared context of the run that cached them.
+                # Re-attach the current ones so that {filename} links are
+                # resolved against the settings and content of this run.
+                article.settings = self.settings
+                article._context = self.context
+
+            if public_excludes is not None:
+                relative_path = posixize_path(os.path.normpath(f))
+                if relative_path in public_excludes:
+                    public_excluded_articles[relative_path] = article
+                    # Record the source path so that it is not copied as a
+                    # static file, but do not generate anything for it.
+                    self._add_failed_source_path(f)
+                    continue
 
             if article.status == "published":
                 all_articles.append(article)
@@ -722,6 +743,8 @@ class ArticlesGenerator(CachingGenerator):
         self.articles, self.translations = _process(all_articles)
         self.hidden_articles, self.hidden_translations = _process(hidden_articles)
         self.drafts, self.drafts_translations = _process(all_drafts)
+
+        self._set_public_excluded_content(public_excluded_articles)
 
         signals.article_generator_pretaxonomy.send(self)
 
@@ -771,6 +794,53 @@ class ArticlesGenerator(CachingGenerator):
         self.save_cache()
         self.readers.save_cache()
         signals.article_generator_finalized.send(self)
+
+    def _set_public_excluded_content(self, public_excluded_articles):
+        """Share articles excluded from the public build via the context.
+
+        ``public_excluded_articles`` maps source paths (relative to the
+        content path) to the excluded Article objects. For each of them,
+        also compute the public published article from the same translation
+        group that {filename} links should be redirected to, or None when
+        no such article exists.
+        """
+        replacements = {}
+        translation_id = self.settings["ARTICLE_TRANSLATION_ID"]
+        if public_excluded_articles and translation_id:
+            if isinstance(translation_id, str):
+                translation_id = (translation_id,)
+            else:
+                translation_id = tuple(sorted(translation_id))
+            groups = defaultdict(list)
+            for article in chain(self.articles, self.translations):
+                key = tuple(getattr(article, attr, None) for attr in translation_id)
+                groups[key].append(article)
+            for path, article in public_excluded_articles.items():
+                key = tuple(getattr(article, attr, None) for attr in translation_id)
+                candidates = groups.get(key)
+                replacements[path] = (
+                    min(candidates, key=self._public_replacement_sort_key)
+                    if candidates
+                    else None
+                )
+        else:
+            for path in public_excluded_articles:
+                replacements[path] = None
+        self.context["public_excluded_content"] = public_excluded_articles
+        self.context["public_link_replacements"] = replacements
+
+    @staticmethod
+    def _public_replacement_sort_key(article):
+        """Sort key to pick a public replacement for an excluded article.
+
+        Articles in the default language come first, ties are broken by
+        language and then by source path, both in lexicographical order.
+        """
+        return (
+            not article.in_default_lang,
+            getattr(article, "lang", None) or "",
+            article.get_relative_source_path() or "",
+        )
 
     def _build_period_archives(self, sorted_articles, articles, settings):
         """
@@ -914,6 +984,13 @@ class PagesGenerator(CachingGenerator):
                     continue
 
                 self.cache_data(f, page)
+            else:
+                # Content objects restored from the cache still carry the
+                # settings and shared context of the run that cached them.
+                # Re-attach the current ones so that {filename} links are
+                # resolved against the settings and content of this run.
+                page.settings = self.settings
+                page._context = self.context
 
             if page.status == "published":
                 all_pages.append(page)
@@ -999,7 +1076,15 @@ class StaticGenerator(Generator):
             exclude=self.settings["STATIC_EXCLUDES"],
             extensions=False,
         )
+        public_excludes = self.settings.get("PUBLIC_EXCLUDE_ARTICLES") or ()
+        public_excludes = {
+            posixize_path(os.path.normpath(path)) for path in public_excludes
+        }
         for f in linked_files | found_files:
+            # sources of articles excluded from the public build must not
+            # be copied as static files either
+            if posixize_path(os.path.normpath(f)) in public_excludes:
+                continue
             # skip content source files unless the user explicitly wants them
             if self.settings["STATIC_EXCLUDE_SOURCES"]:
                 if self._is_potential_source_path(f):

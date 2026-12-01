@@ -5,7 +5,9 @@ import logging
 import multiprocessing
 import os
 import pprint
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 from collections.abc import Iterable
@@ -91,6 +93,70 @@ class Pelican:
         self.settings["PLUGINS"] = [get_plugin_name(p) for p in self.plugins]
 
     def run(self):
+        """Run the generators and return"""
+        if self.settings.get("PUBLIC_EXCLUDE_ARTICLES") is None:
+            self._run()
+        else:
+            self._run_public_build()
+
+    def _run_public_build(self):
+        """Build the public version of the site into a staging directory and
+        move it into place only once it has been generated successfully.
+
+        The existing output directory is left untouched if the build fails,
+        and files from previous builds that are not generated again are
+        removed when the new output is moved into place.
+        """
+        output_path = self.output_path
+        final_path = os.path.abspath(output_path)
+        parent = os.path.dirname(final_path)
+        os.makedirs(parent, exist_ok=True)
+        staging_path = tempfile.mkdtemp(prefix=".pelican-public-", dir=parent)
+        try:
+            self.output_path = staging_path
+            self._run()
+            self.output_path = output_path
+            self._swap_output_directory(staging_path, final_path)
+            staging_path = None
+        finally:
+            self.output_path = output_path
+            if staging_path is not None:
+                shutil.rmtree(staging_path, ignore_errors=True)
+
+    def _swap_output_directory(self, staging_path, output_path):
+        """Replace the output directory with the staged build result."""
+        if not os.path.lexists(output_path):
+            os.rename(staging_path, output_path)
+            return
+
+        parent = os.path.dirname(os.path.abspath(output_path))
+        backup_path = tempfile.mkdtemp(prefix=".pelican-backup-", dir=parent)
+        os.rmdir(backup_path)
+        os.rename(output_path, backup_path)
+        try:
+            os.rename(staging_path, output_path)
+        except Exception:
+            # roll back to the previous output directory
+            os.rename(backup_path, output_path)
+            raise
+
+        try:
+            # carry over files and directories on the retention list
+            for retain in self.output_retention:
+                old = os.path.join(backup_path, retain)
+                new = os.path.join(output_path, retain)
+                if os.path.lexists(old) and not os.path.lexists(new):
+                    try:
+                        os.rename(old, new)
+                    except OSError as e:
+                        logger.error("Unable to retain %s: %s", old, e)
+        finally:
+            if os.path.isdir(backup_path) and not os.path.islink(backup_path):
+                shutil.rmtree(backup_path, ignore_errors=True)
+            elif os.path.lexists(backup_path):
+                os.remove(backup_path)
+
+    def _run(self):
         """Run the generators and return"""
         start_time = time.time()
 

@@ -96,6 +96,45 @@ Basic settings
 
       OUTPUT_RETENTION = [".hg", ".git", ".bzr"]
 
+.. data:: PUBLIC_EXCLUDE_ARTICLES = None
+
+   A list of article source paths to exclude when building a public version
+   of the site, while the full version keeps publishing everything. Paths
+   are relative to the content path and must use ``/`` as the separator::
+
+      PUBLIC_EXCLUDE_ARTICLES = ["articles/draft-translation.md"]
+
+   The default, ``None``, keeps the usual build behavior. When set to a
+   list, the build is treated as a public build:
+
+   - Excluded articles produce no pages and are left out of the index,
+     category, tag, author and archive pages, translation navigation, and
+     the generated feeds. Their source files are never copied as static
+     files, and listing and feed content is selected from the remaining
+     articles following the usual translation grouping rules.
+   - ``{filename}`` links in article or page content and summaries that
+     point to an excluded article are redirected to a published public
+     article from the same translation group, preferring ``DEFAULT_LANG``
+     and then the first language and source path in lexicographical order.
+     The rewritten link uses the new target's title as its link text and
+     drops any query string or fragment. When no public replacement
+     exists, the whole link is replaced by the plain text ``[未公开]``.
+   - The site is generated in a staging directory that replaces the output
+     directory only when the build succeeds, so files left over from
+     previous builds are removed, while a failed build leaves the existing
+     output directory untouched.
+
+   Duplicate entries and entries pointing to source files that no longer
+   exist are allowed. Any other value — a non-list value, non-string
+   entries, absolute paths, backslashes, empty path segments, or ``.`` and
+   ``..`` segments — aborts the build with a non-zero exit status.
+
+   The public and full versions should use separate output directories.
+   They may share the same ``CACHE_PATH`` (located outside the output
+   directories): content caching at the reader or generator layer stays
+   correct when only this setting changes between builds, and unchanged
+   sources keep hitting the cache.
+
 .. data:: JINJA_ENVIRONMENT = {'trim_blocks': True, 'lstrip_blocks': True}
 
    A dictionary of custom Jinja2 environment variables you want to use. This

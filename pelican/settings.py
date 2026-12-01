@@ -3,7 +3,9 @@ import importlib.util
 import inspect
 import locale
 import logging
+import ntpath
 import os
+import posixpath
 import re
 import sys
 from os.path import isabs
@@ -68,6 +70,7 @@ DEFAULT_CONFIG = {
     "REVERSE_CATEGORY_ORDER": False,
     "DELETE_OUTPUT_DIRECTORY": False,
     "OUTPUT_RETENTION": [],
+    "PUBLIC_EXCLUDE_ARTICLES": None,
     "INDEX_SAVE_AS": "index.html",
     "ARTICLE_URL": "{slug}.html",
     "ARTICLE_SAVE_AS": "{slug}.html",
@@ -569,6 +572,49 @@ def handle_deprecated_settings(settings: Settings) -> Settings:
     return settings
 
 
+def _validate_public_exclude_articles(value: Any) -> list:
+    """Validate a PUBLIC_EXCLUDE_ARTICLES setting value.
+
+    The value must be a list of article source paths, relative to the
+    content path and using '/' as the path separator. Anything else
+    raises a ValueError, which aborts the build with a non-zero exit
+    status. Duplicate entries and entries pointing to source files that
+    do not (or no longer) exist are accepted.
+    """
+    if not isinstance(value, list):
+        raise ValueError(
+            "PUBLIC_EXCLUDE_ARTICLES must be a list of article source "
+            f"paths relative to the content path, got {value!r}"
+        )
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(
+                f"PUBLIC_EXCLUDE_ARTICLES entries must be strings, got {item!r}"
+            )
+        if "\\" in item:
+            raise ValueError(
+                "PUBLIC_EXCLUDE_ARTICLES entries must use '/' as the "
+                f"path separator, got {item!r}"
+            )
+        if posixpath.isabs(item) or ntpath.isabs(item):
+            raise ValueError(
+                "PUBLIC_EXCLUDE_ARTICLES entries must be relative to the "
+                f"content path, got the absolute path {item!r}"
+            )
+        segments = item.split("/")
+        if any(segment == "" for segment in segments):
+            raise ValueError(
+                "PUBLIC_EXCLUDE_ARTICLES entries must not be empty or "
+                f"contain empty path segments, got {item!r}"
+            )
+        if any(segment in (".", "..") for segment in segments):
+            raise ValueError(
+                "PUBLIC_EXCLUDE_ARTICLES entries must not contain '.' or "
+                f"'..' path segments, got {item!r}"
+            )
+    return value
+
+
 def configure_settings(settings: Settings) -> Settings:
     """Provide optimizations, error checking, and warnings for the given
     settings.
@@ -620,6 +666,12 @@ def configure_settings(settings: Settings) -> Settings:
                 value,
                 DEFAULT_CONFIG[key],
             )
+
+    # validate PUBLIC_EXCLUDE_ARTICLES (invalid values abort the build)
+    if settings.get("PUBLIC_EXCLUDE_ARTICLES") is not None:
+        settings["PUBLIC_EXCLUDE_ARTICLES"] = _validate_public_exclude_articles(
+            settings["PUBLIC_EXCLUDE_ARTICLES"]
+        )
 
     # try to set the different locales, fallback on the default.
     locales = settings.get("LOCALE", DEFAULT_CONFIG["LOCALE"])

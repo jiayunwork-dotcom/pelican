@@ -34,6 +34,10 @@ from pelican.utils import (
 
 logger = logging.getLogger(__name__)
 
+# Text that replaces a {filename} link pointing to an article excluded
+# from the public build when no public replacement can be found.
+PUBLIC_EXCLUDED_LINK_TEXT = "[未公开]"
+
 
 class Content:
     """Represents a content.
@@ -381,6 +385,112 @@ class Content:
             (?P=quote)"""
         return re.compile(regex, re.X)
 
+    def _get_public_excluded_link_regex(self) -> re.Pattern:
+        """Regex matching a whole anchor element with an intrasite href."""
+        intrasite_link_regex = self.settings["INTRASITE_LINK_REGEX"]
+        regex = rf"""
+            (?P<markup><a\b[^>]*?\shref\s*=\s*)  # opening tag up to href=
+            (?P<quote>["\'])      # require value to be quoted
+            (?P<path>{intrasite_link_regex}(?P<value>.*?))  # the url value
+            (?P=quote)
+            (?P<attrs>[^>]*>)     # remaining attributes and tag end
+            (?P<text>.*?)         # the link text
+            (?P<close></a\s*>)"""
+        return re.compile(regex, re.X | re.S)
+
+    def _find_public_excluded_content(
+        self, value: ParseResult
+    ) -> tuple[Optional[str], Optional["Content"]]:
+        """Return the (path, content) pair for an intrasite link value if it
+        points to an article excluded from the public build, (None, None)
+        otherwise.
+        """
+        excluded = self._context.get("public_excluded_content")
+        if not excluded:
+            return None, None
+
+        def _find_path(path: str) -> tuple[Optional[str], Optional["Content"]]:
+            if path.startswith("/"):
+                path = path[1:]
+            else:
+                # relative to the source path of this content
+                path = self.get_relative_source_path(
+                    os.path.join(self.relative_dir, path)
+                )
+            return path, excluded.get(path)
+
+        # try path
+        path, result = _find_path(value.path)
+        if result is not None:
+            return path, result
+
+        # try unquoted path
+        path, result = _find_path(unquote(value.path))
+        if result is not None:
+            return path, result
+
+        # try html unescaped url
+        unescaped_url = urlparse(unescape(value.geturl()))
+        path, result = _find_path(unescaped_url.path)
+        if result is not None:
+            return path, result
+
+        return None, None
+
+    def _public_excluded_link_replacer(self, siteurl: str, m: re.Match) -> str:
+        """Rewrite an anchor linking to an article excluded from the public
+        build, so it points to a public article from the same translation
+        group instead (or becomes plain text when there is none).
+        """
+        if m.group("what") != "filename":
+            return m.group(0)
+
+        value = urlparse(m.group("value"))
+        path, linked_content = self._find_public_excluded_content(value)
+        if linked_content is None:
+            return m.group(0)
+
+        replacements = self._context.get("public_link_replacements") or {}
+        replacement = replacements.get(path)
+        if replacement is None:
+            logger.warning(
+                "Replacing link to non-public article '%s' in %s with plain "
+                "text: no public article found in its translation group.",
+                value.geturl(),
+                self.get_relative_source_path(),
+                extra={
+                    "limit_msg": (
+                        "Other links to non-public articles "
+                        "were replaced with plain text"
+                    )
+                },
+            )
+            return PUBLIC_EXCLUDED_LINK_TEXT
+
+        if self.settings["RELATIVE_URLS"]:
+            url = os.path.join(siteurl, replacement.url)
+        else:
+            if not siteurl.endswith("/"):
+                siteurl += "/"
+            url = urljoin(siteurl, replacement.url)
+        url = url.replace("\\", "/")  # for Windows paths.
+        logger.debug(
+            "Rewriting link to non-public article '%s' in %s: now points to %s.",
+            value.geturl(),
+            self.get_relative_source_path(),
+            replacement.get_relative_source_path(),
+        )
+        return f'<a href="{url}">{replacement.title}</a>'
+
+    def _update_public_excluded_links(self, content: str, siteurl: str) -> str:
+        """Rewrite links to articles excluded from the public build."""
+        if not self._context.get("public_excluded_content"):
+            return content
+        hrefs = self._get_public_excluded_link_regex()
+        return hrefs.sub(
+            lambda m: self._public_excluded_link_replacer(siteurl, m), content
+        )
+
     def _update_content(self, content: str, siteurl: str) -> str:
         """Update the content attribute.
 
@@ -394,6 +504,8 @@ class Content:
         if not content:
             return content
 
+        if self.settings.get("PUBLIC_EXCLUDE_ARTICLES") is not None:
+            content = self._update_public_excluded_links(content, siteurl)
         hrefs = self._get_intrasite_link_regex()
         return hrefs.sub(lambda m: self._link_replacer(siteurl, m), content)
 
